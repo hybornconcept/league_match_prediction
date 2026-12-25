@@ -29,7 +29,8 @@ htmlcov/
 .ipynb_checkpoints/
 
 # Generated data; source CSVs are subject to football-data.co.uk copyright
-data/
+data/interim/
+data/raw/
 
 # Operating-system files
 .DS_Store
