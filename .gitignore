@@ -34,3 +34,14 @@ data/
 # Operating-system files
 .DS_Store
 Thumbs.db
+cd "C:\Users\hayze\Documents\league_match_predictions"
+
+$repo = "https://github.com/hybornconcept/league_match_prediction.git"
+if ((git remote) -contains "origin") {
+    git remote set-url origin $repo
+} else {
+    git remote add origin $repo
+}
+
+git remote -v
+git push -u origin main
