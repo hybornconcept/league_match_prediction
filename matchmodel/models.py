@@ -18,7 +18,7 @@ def _prep():
 # 1. Logistic regression: simple and hard to overfit
 class Logit:
     def fit(self, X, seq, y, goals):
-        self.m = make_pipeline(_prep(), LogisticRegression(C=.02, max_iter=3000)).fit(X, y)
+        self.m = make_pipeline(_prep(), LogisticRegression(alpha=50, max_iter=3000)).fit(X, y)
         return self
 
     def predict(self, X, seq):

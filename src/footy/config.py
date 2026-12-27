@@ -1,5 +1,6 @@
 """Project-wide settings: paths, leagues, seasons and the download URL."""
 
+from datetime import date
 from pathlib import Path
 
 # src/footy/config.py -> parents[2] is the project root
@@ -24,10 +25,15 @@ LEAGUES = {
     "F1": "L1",
 }
 
-# Season codes: "2526" means 2025/26.
+# Season codes: "2526" means 2025/26. A new season starts on 1 July, with no code change needed.
 BURN_IN_SEASONS = ["2021"]  # 2020/21, behind closed doors: warm-up only
-MODEL_SEASONS = ["2122", "2223", "2324", "2425", "2526"]
-CURRENT_SEASON = "2627"
+def season_code(day: date) -> str:
+    start = (day.year if day.month >= 7 else day.year - 1) % 100
+    return f"{start:02d}{start + 1:02d}"
+
+
+CURRENT_SEASON = season_code(date.today())
+MODEL_SEASONS = [f"{y:02d}{y + 1:02d}" for y in range(21, int(CURRENT_SEASON[:2]))]
 ALL_SEASONS = BURN_IN_SEASONS + MODEL_SEASONS + [CURRENT_SEASON]
 
 # The CSVs have a Time column but no time zone. This is an assumption:

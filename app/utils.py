@@ -415,7 +415,7 @@ def probability_summary_html(
 
     pie_specs = (
         *((code, short_label, prob, color) for code, _, short_label, prob, color in outcomes),
-        ("1X", "Double chance", float(result["double_chance_%"]), "#c4b5fd"),
+        ("DC", str(result.get("double_chance", "Double chance")), float(result["double_chance_%"]), "#c4b5fd"),
     )
     pies = [
         f'<div style="display:flex;flex-direction:column;align-items:center;gap:4px;min-width:0">'

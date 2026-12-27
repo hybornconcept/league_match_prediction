@@ -10,6 +10,7 @@ from footy import config
 from footy.clean import clean
 from footy.download import download_all
 from footy.merge import merge_raw
+from footy.update import update
 from footy.validate import validate
 
 STEPS = ["download", "merge", "clean", "validate", "all"]
@@ -22,6 +23,15 @@ def main() -> None:
     args = parser.parse_args()
 
     run_all = args.step == "all"
+
+    if run_all and not args.force:
+        try:
+            matches = update()
+        except requests.exceptions.ConnectionError as exc:
+            parser.error(f"Unable to connect to football-data.co.uk. Check your connection. Details: {exc}")
+        if validate(matches):
+            sys.exit(1)
+        return
 
     if run_all or args.step == "download":
         try:

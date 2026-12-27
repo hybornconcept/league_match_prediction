@@ -30,12 +30,19 @@ def read_raw_csv(path: Path) -> pd.DataFrame:
     return df
 
 
+def merge_files(paths: list[Path]) -> pd.DataFrame:
+    """Stack just these raw files."""
+    return pd.concat([read_raw_csv(p) for p in paths], ignore_index=True, sort=False).astype("string")
+
+
 def merge_raw() -> pd.DataFrame:
     frames = []
     for season in config.ALL_SEASONS:
         for div in config.LEAGUES:
             path = raw_path(season, div)
             if not path.exists():
+                if season == config.CURRENT_SEASON:
+                    continue
                 raise FileNotFoundError(f"{path} is missing. Run the download step first.")
             frames.append(read_raw_csv(path))
 

@@ -208,7 +208,7 @@ def add_market_probs(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def clean(raw: pd.DataFrame) -> pd.DataFrame:
+def clean(raw: pd.DataFrame, save: bool = True) -> pd.DataFrame:
     df = select_and_rename(raw)
     df = cast_numbers(df)
     df = drop_unplayed(df)
@@ -220,7 +220,12 @@ def clean(raw: pd.DataFrame) -> pd.DataFrame:
 
     df = df[FINAL_COLUMNS].sort_values(["match_date", "div", "home_team_id"], ignore_index=True)
 
+    if save:
+        save_matches(df)
+    return df
+
+
+def save_matches(df: pd.DataFrame) -> None:
     config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     df.to_parquet(config.MATCHES_PATH, index=False, compression="zstd")
     print(f"cleaned -> {len(df):,} matches saved to {config.MATCHES_PATH}")
-    return df

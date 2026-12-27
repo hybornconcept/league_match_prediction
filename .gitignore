@@ -46,3 +46,7 @@ if ((git remote) -contains "origin") {
 
 git remote -v
 git push -u origin main
+# rebuilt by the daily job
+data/serving/
+data/processed/oof.parquet
+models/oof_cache.joblib

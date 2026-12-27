@@ -38,7 +38,14 @@ def download_all(force_all: bool = False) -> None:
     for season in config.ALL_SEASONS:
         for div in config.LEAGUES:
             force = force_all or season == config.CURRENT_SEASON
-            fetched = download_one(season, div, force=force)
+            try:
+                fetched = download_one(season, div, force=force)
+            except (requests.HTTPError, ValueError) as exc:
+                # Early in a new season the file may not be published yet.
+                if season != config.CURRENT_SEASON or time.localtime().tm_mon not in (7, 8):
+                    raise
+                print(f"{season} {div:<3} not published yet ({exc})")
+                continue
             status = "downloaded" if fetched else "cached"
             print(f"{season} {div:<3} {status}")
             if fetched:

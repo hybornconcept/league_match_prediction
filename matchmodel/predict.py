@@ -1,11 +1,11 @@
-"""Predict upcoming fixtures.
+"""Predict upcoming fixtures (batched).
 
   python -m matchmodel.predict --home Barcelona --away "Real Madrid" --date 2027-01-10
-  python -m matchmodel.predict --home Arsenal --away Chelsea --date 2027-01-03 --odds 1.95 3.6 3.9
   python -m matchmodel.predict --fixtures fixtures.csv --out predictions.csv
 """
 import argparse
 import difflib
+import re
 from functools import lru_cache
 from pathlib import Path
 import joblib
@@ -15,9 +15,10 @@ from .features import build, devig
 from .models import blend
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA = next((p for p in (ROOT / "data/processed/matches.parquet", ROOT / "data/matches.parquet") if p.exists()),
-            ROOT / "data/processed/matches.parquet")
+DATA = ROOT / "data/processed/matches.parquet"
 MODEL = ROOT / "models/match_model_v2.joblib"
+ODDS = (("odds_h", "odds_avg_h"), ("odds_d", "odds_avg_d"), ("odds_a", "odds_avg_a"),
+        ("over25", "odds_avg_over25"), ("under25", "odds_avg_under25"))
 
 
 @lru_cache(maxsize=1)
@@ -48,27 +49,34 @@ def find_team(name, names):
     raise ValueError(f"Unknown team '{name}'." + (f" Did you mean: {', '.join(near)}?" if near else ""))
 
 
+def _slug(name):
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
 def _fixture_rows(history, fixtures):
-    names = sorted(set(history.home_team) | set(history.away_team))
-    ids = dict(zip(history.home_team, history.home_team_id))
-    league = history.sort_values("match_date").groupby("home_team").league.last()
+    both = pd.concat([history[["match_date", "league", f"{s}_team", f"{s}_team_id"]]
+                     .set_axis(["date", "league", "team", "id"], axis=1) for s in ("home", "away")])
+    latest = both.sort_values("date").groupby("team")[["league", "id"]].last()
+    names, ids, leagues = list(latest.index), latest.id.to_dict(), latest.league.to_dict()
     last_result = history.loc[history.ftr.isin(["H", "D", "A"]), "match_date"].max()
     rows = []
     for n, f in enumerate(fixtures):
-        h, a = find_team(f["home"], names), find_team(f["away"], names)
+        # a fixture that states its league may include a newly promoted club with no history yet
+        new_ok = bool(f.get("league"))
+        h, a = (t if new_ok and t not in ids else find_team(t, names) for t in (f["home"], f["away"]))
         date = pd.Timestamp(f["date"]).normalize()
         if h == a:
             raise ValueError("A team cannot play itself.")
-        if league[h] != league[a]:
-            raise ValueError(f"{h} ({league[h]}) and {a} ({league[a]}) are in different leagues; "
+        lg_h, lg_a = leagues.get(h, f.get("league")), leagues.get(a, f.get("league"))
+        if not new_ok and lg_h != lg_a:
+            raise ValueError(f"{h} ({lg_h}) and {a} ({lg_a}) are in different leagues; "
                              "the model is only valid for league matches.")
-        if date <= last_result:
-            raise ValueError(f"Fixture date {date.date()} is not after the latest result ({last_result.date()}).")
-        row = {"match_id": f"~fixture_{n:05d}", "league": league[h], "season": season_of(date),
+        if date < last_result:
+            raise ValueError(f"Fixture date {date.date()} is before the latest result ({last_result.date()}).")
+        row = {"match_id": f"~fixture_{n:05d}", "league": f.get("league") or lg_h, "season": season_of(date),
                "match_date": date, "home_team": h, "away_team": a,
-               "home_team_id": ids[h], "away_team_id": ids[a], "ftr": None}
-        for key, col in (("odds_h", "odds_avg_h"), ("odds_d", "odds_avg_d"), ("odds_a", "odds_avg_a"),
-                         ("over25", "odds_avg_over25"), ("under25", "odds_avg_under25")):
+               "home_team_id": ids.get(h, _slug(h)), "away_team_id": ids.get(a, _slug(a)), "ftr": None}
+        for key, col in ODDS:
             v = f.get(key)
             row[col] = np.nan if v is None or pd.isna(v) else float(v)
         rows.append(row)
@@ -76,32 +84,35 @@ def _fixture_rows(history, fixtures):
 
 
 def predict(fixtures, data=DATA, model=MODEL):
-    """fixtures: list of dicts {home, away, date[, odds_h, odds_d, odds_a, over25, under25]}."""
+    """fixtures: list of dicts {home, away, date[, league, odds_h, odds_d, odds_a, over25, under25]}."""
     if not fixtures:
         return pd.DataFrame()
     art = _load(str(model), Path(model).stat().st_mtime)
     history = pd.read_parquet(data) if isinstance(data, (str, Path)) else data
     new = _fixture_rows(history, fixtures)
     df, F, S = build(pd.concat([history, new], ignore_index=True))
+    pos = pd.Series(df.index, index=df.match_id).loc[new.match_id].to_numpy()
+    has_odds = np.array([not np.isnan(devig(*o)[0]) for o in
+                         new[["odds_avg_h", "odds_avg_d", "odds_avg_a"]].to_numpy(float)])
+    P = np.zeros((len(new), 3))
+    for variant, mask in (("market", has_odds), ("stats", ~has_odds)):
+        if mask.any():
+            a, idx = art[variant], pos[mask]
+            X = F.iloc[idx][a["columns"]]
+            P[mask] = blend([m.predict(X, S[idx]) for m in a["models"].values()], a["weights"])
     out = []
-    for _, fx in new.iterrows():
-        i = df.index[df.match_id == fx.match_id][0]
-        has_odds = not any(np.isnan(devig(fx.odds_avg_h, fx.odds_avg_d, fx.odds_avg_a)))
-        variant = "market" if has_odds else "stats"
-        a = art[variant]
-        X, seq = F.loc[[i], a["columns"]], S[[i]]
-        p = blend([m.predict(X, seq) for m in a["models"].values()], a["weights"])[0]
+    for fx, p, odds in zip(new.itertuples(), P, has_odds):
         h, d, w = percentages(p)
-        top = max(p)
-        tier = "STRONG" if top >= .70 else "GOOD" if top >= .60 else "OPEN"
+        top = p.max()
         double = max((p[0] + p[1], f"{fx.home_team} or draw"), (p[1] + p[2], f"{fx.away_team} or draw"),
                      (p[0] + p[2], "either team to win"))
         out.append({"date": fx.match_date.date().isoformat(), "league": fx.league,
                     "home": fx.home_team, "away": fx.away_team,
                     "home_win_%": h, "draw_%": d, "away_win_%": w,
-                    "pick": [f"{fx.home_team} win", "Draw", f"{fx.away_team} win"][int(np.argmax(p))],
-                    "confidence": tier, "double_chance": double[1], "double_chance_%": round(100 * double[0], 1),
-                    "model": "with odds" if has_odds else "stats only"})
+                    "pick": [f"{fx.home_team} win", "Draw", f"{fx.away_team} win"][int(p.argmax())],
+                    "confidence": "STRONG" if top >= .70 else "GOOD" if top >= .60 else "OPEN",
+                    "double_chance": double[1], "double_chance_%": round(100 * double[0], 1),
+                    "model": "with odds" if odds else "stats only"})
     return pd.DataFrame(out)
 
 
