@@ -50,3 +50,5 @@ git push -u origin main
 data/serving/
 data/processed/oof.parquet
 models/oof_cache.joblib
+
+credential*.json
