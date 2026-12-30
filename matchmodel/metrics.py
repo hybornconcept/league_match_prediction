@@ -56,3 +56,31 @@ def calibration(P, y):
     return pd.DataFrame([{"Model said": f"{b * 10}-{b * 10 + 10}%", "Average said": p[band == b].mean(),
                           "Actually happened": t[band == b].mean(), "Cases": int((band == b).sum())}
                          for b in range(10) if (band == b).sum() >= 20])
+
+
+def _binary_log_loss(p, y):
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return float(-(y * np.log(p) + (1 - y) * np.log(1 - p)).mean())
+
+
+def goals_summary(oof) -> dict:
+    """Per market: model vs the league's usual rate (and vs bookmaker odds for over 2.5)."""
+    out = {}
+    for name in ("over25", "btts"):
+        y, p, base = (oof[c].to_numpy(float) for c in (f"y_{name}", f"p_{name}", f"base_{name}"))
+        out[name] = {"matches": len(y), "happened": float(y.mean()),
+                     "accuracy": float(((p >= .5) == y).mean()),
+                     "usual_accuracy": float(((base >= .5) == y).mean()),
+                     "log_loss": _binary_log_loss(p, y), "usual_log_loss": _binary_log_loss(base, y)}
+        # one bad season must not be hidden by the others
+        gains = [_binary_log_loss(g[f"base_{name}"].to_numpy(float), g[f"y_{name}"].to_numpy(float))
+                 - _binary_log_loss(g[f"p_{name}"].to_numpy(float), g[f"y_{name}"].to_numpy(float))
+                 for _, g in oof.groupby("season")]
+        out[name]["seasons_better"] = int(sum(g > 0 for g in gains))
+        out[name]["seasons"] = len(gains)
+        out[name]["passes"] = out[name]["log_loss"] < out[name]["usual_log_loss"] - .002
+        if name == "over25":
+            m = np.isfinite(oof.book_over25.to_numpy(float))
+            out[name]["book_log_loss"] = _binary_log_loss(oof.book_over25.to_numpy(float)[m], y[m])
+            out[name]["model_log_loss_same_matches"] = _binary_log_loss(p[m], y[m])
+    return out

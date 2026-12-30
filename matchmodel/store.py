@@ -4,7 +4,8 @@ from pathlib import Path
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLES = ("matches", "predictions", "oof", "meta")
+TABLES = ("matches", "predictions", "oof", "meta", "predictions_log", "markets", "markets_oof")
+OPTIONAL = ("predictions_log", "markets", "markets_oof")   # may not exist until a later run
 
 
 def _client(credentials_info=None):
@@ -38,6 +39,10 @@ def write(tables, log=None, root=ROOT, client=None):
     folder.mkdir(parents=True, exist_ok=True)
     for name, frame in tables.items():
         frame.to_parquet(folder / f"{name}.parquet", index=False)
+    if log is not None and len(log):   # the log only grows
+        path = folder / "predictions_log.parquet"
+        history = pd.concat([pd.read_parquet(path), log], ignore_index=True) if path.exists() else log
+        history.to_parquet(path, index=False)
     if not (client or os.environ.get("GCP_PROJECT")):
         print("GCP_PROJECT not set: saved locally only")
         return
@@ -59,10 +64,20 @@ def read(name, credentials_info=None, root=ROOT):
     if name not in TABLES:
         raise ValueError(f"unknown table {name}")
     if credentials_info or os.environ.get("GCP_PROJECT"):
+        from google.api_core.exceptions import NotFound
+
         client = _client(credentials_info)
-        frame = client.query(f"SELECT * FROM `{client.project}.{dataset()}.{name}`").to_dataframe()
+        try:
+            frame = client.query(f"SELECT * FROM `{client.project}.{dataset()}.{name}`").to_dataframe(create_bqstorage_client=False)
+        except NotFound:
+            if name in OPTIONAL:
+                return pd.DataFrame()
+            raise
         for col in ("match_date",):
             if col in frame:
                 frame[col] = pd.to_datetime(frame[col]).dt.tz_localize(None)
         return frame
-    return pd.read_parquet(Path(root) / f"data/serving/{name}.parquet")
+    path = Path(root) / f"data/serving/{name}.parquet"
+    if name in OPTIONAL and not path.exists():
+        return pd.DataFrame()
+    return pd.read_parquet(path)

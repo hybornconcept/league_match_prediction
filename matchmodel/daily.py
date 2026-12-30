@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 import pandas as pd
-from . import store
+from . import markets, store
 from .schedule import load_schedule
 from .serve import build_tables
 from .train import train
@@ -50,7 +50,10 @@ def run(skip_download=False, root=ROOT, force=False, backfill_venues=False):
                           "venues_found": int(results.venue.notna().sum())}])
     soon = preds[preds.scheduled & (preds.match_date <= pd.Timestamp(now.date()) + pd.Timedelta(days=7))] \
         if len(preds) else preds
-    store.write({"matches": results, "predictions": preds,
+    goals, goals_oof = markets.run(matches, preds)
+    goals = goals.merge(preds[["league", "home", "away", "match_date", "kickoff_utc", "venue", "scheduled"]],
+                        on=["league", "home", "away"])
+    store.write({"matches": results, "predictions": preds, "markets": goals, "markets_oof": goals_oof,
                  "oof": pd.read_parquet(root / "data/processed/oof.parquet"), "meta": meta},
                 log=soon.assign(predicted_at=now), root=root)
     print(f"done in {time.time() - start:.0f}s: {len(results):,} results, {len(preds):,} predictions")

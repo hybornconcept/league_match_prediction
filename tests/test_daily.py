@@ -85,11 +85,41 @@ def test_app_renders_and_sliders_work():
         pytest.skip("run python -m matchmodel.daily first")
     at = AppTest.from_file(str(root / "app/streamlit_app.py"), default_timeout=120).run()
     assert not at.exception and not at.error
+    assert not at.dataframe or "match_id" not in at.dataframe[0].value.columns  # no stray raw tables
     next(s for s in at.slider if s.label == "Minimum confidence").set_value(0.7).run()
     next(s for s in at.slider if s.label == "Temperature").set_value(1.5).run()
+    assert [tab.label for tab in at.tabs] == ["Match preview", "Goals markets", "Season track record", "AI chat", "Model track record"]
     for league in ("EPL", "L1"):
-        at.selectbox[0].select(league).run()
+        at.selectbox(key="preview_league").select(league).run()
+        at.selectbox(key="goals_league").select(league).run()
         assert not at.exception
+
+
+def test_predict_button_and_played_match():
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "data/serving/meta.parquet").exists():
+        pytest.skip("run python -m matchmodel.daily first")
+    preds, games = store.read("predictions"), store.read("matches")
+    app = AppTest.from_file(str(root / "app/streamlit_app.py"), default_timeout=120).run()
+
+    def choose(league, home, away):
+        app.selectbox(key="preview_league").select(league).run()
+        app.selectbox(key=f"preview_home_{league}").select(home).run()
+        app.selectbox(key=f"preview_away_{league}").select(away).run()
+
+    nxt = preds[preds.league == "EPL"].iloc[0]
+    choose("EPL", nxt.home, nxt.away)
+    assert any("Press **Predict match**" in i.value for i in app.info)
+    next(b for b in app.button if b.label == "Predict match").click().run()
+    assert not app.exception and not any("Press **Predict match**" in i.value for i in app.info)
+
+    epl = games[games.league == "EPL"]
+    done = epl[epl.season == epl.season.max()].iloc[-1]
+    choose("EPL", done.home_team, done.away_team)
+    assert not app.exception and "Predict match" not in [b.label for b in app.button]
+    assert any("already been played" in w.value for w in app.warning)
 
 
 def test_update_fetches_only_the_current_season_and_adds_new_matches(tmp_path, monkeypatch):
@@ -147,3 +177,194 @@ def test_events_are_stored_and_newer_copy_wins(matches, tmp_path):
     for score in (None, (2, 0)):
         out = schedule.update_events(matches, root=tmp_path, get=lambda *a, **k: Reply(score))
     assert len(out) == 1 and out.completed.item() and out.fthg.item() == 2
+
+
+def test_live_record_counts_only_predictions_saved_before_kickoff():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/tabs"))
+    from tab_season import build_record
+
+    kickoff = pd.Timestamp("2027-01-02 15:00", tz="UTC")
+    games = pd.DataFrame([{"league": "EPL", "season": "2026-27", "home_team": h, "away_team": a,
+                           "match_date": pd.Timestamp("2027-01-02"), "kickoff_utc": kickoff, "fthg": 2, "ftag": 0}
+                          for h, a in (("Arsenal", "Chelsea"), ("Leeds", "Fulham"))])
+
+    def entry(home, away, when, p_home):
+        return {"league": "EPL", "home": home, "away": away, "home_win_pct": p_home, "draw_pct": 20.0,
+                "away_win_pct": 80 - p_home, "match_date": pd.Timestamp("2027-01-02"), "kickoff_utc": kickoff,
+                "predicted_at": pd.Timestamp(when, tz="UTC")}
+
+    log = pd.DataFrame([entry("Arsenal", "Chelsea", "2027-01-01 05:00", 50.0),
+                        entry("Arsenal", "Chelsea", "2027-01-02 05:00", 60.0),
+                        entry("Arsenal", "Chelsea", "2027-01-02 18:00", 10.0),   # after kickoff
+                        entry("Leeds", "Fulham", "2027-01-02 16:00", 70.0)])     # after kickoff only
+    record = build_record(log, games)
+    assert len(record) == 1 and record.Confidence.item() == 60 and record.Result.item() == ["Correct"]
+    assert record.Trend.item() == [50.0, 60.0]
+    assert build_record(pd.DataFrame(), games).empty
+
+
+def test_log_is_appended_locally(tmp_path, monkeypatch):
+    monkeypatch.delenv("GCP_PROJECT", raising=False)
+    assert store.read("predictions_log", root=tmp_path).empty
+    for _ in range(2):
+        store.write({}, log=pd.DataFrame({"a": [1]}), root=tmp_path)
+    assert len(store.read("predictions_log", root=tmp_path)) == 2
+
+
+def test_season_matches_without_a_saved_prediction_use_the_labelled_back_test():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/tabs"))
+    from tab_season import BACKTEST, build_record
+
+    games = store.read("matches") if (store.ROOT / "data/serving/matches.parquet").exists() else None
+    if games is None:
+        pytest.skip("run python -m matchmodel.daily first")
+    oof = store.read("oof")
+    record = build_record(pd.DataFrame(), games, oof)
+    season = games[games.season == games.season.max()]
+    assert len(record) == season.match_id.isin(oof.match_id).sum() > 0
+    assert set(record.Source.str[0]) == {BACKTEST} and record["Predicted on"].isna().all()
+
+
+def app_module(name):
+    import importlib
+    import sys
+    from pathlib import Path
+    app = Path(__file__).resolve().parents[1] / "app"
+    sys.path[:0] = [str(app), str(app / "tabs")]
+    return importlib.import_module(name)
+
+
+def test_goals_probabilities_match_a_direct_calculation():
+    from scipy.stats import poisson
+    from matchmodel.markets import grid_probabilities
+    over, both = grid_probabilities(np.array([1.6]), np.array([1.1]), 0.0)
+    np.testing.assert_allclose(over, 1 - poisson.cdf(2, 2.7), atol=1e-4)
+    np.testing.assert_allclose(both, (1 - np.exp(-1.6)) * (1 - np.exp(-1.1)), atol=1e-4)
+
+
+@pytest.fixture(scope="module")
+def chat_tools():
+    if not (store.ROOT / "data/serving/markets.parquet").exists():
+        pytest.skip("run python -m matchmodel.daily first")
+    names = ("matches", "predictions", "markets", "oof", "predictions_log")
+    return app_module("tab_chat").Tools({n: store.read(n) for n in names}, today=pd.Timestamp("2026-12-29"))
+
+
+def test_chat_tools_return_the_table_numbers(chat_tools):
+    import json
+    row = store.read("predictions").iloc[0]
+    out = json.loads(chat_tools.run("match_prediction", {"home": row.home.lower(), "away": row.away})[0])
+    assert out["home_win_pct"] == row.home_win_pct and "over_2_5_goals_pct" in out
+    assert chat_tools.run("team_form", {"team": "Nowhere Rovers"})[1]
+    assert chat_tools.run("delete_everything", {})[1]
+    assert json.loads(chat_tools.run("track_record", {})[0])["season_matches"] > 0
+
+
+def fake_groq(*turns):
+    """Returns (post function, list of request messages). A turn is a reply message or an exception to raise."""
+    sent = []
+
+    class Reply:
+        def __init__(self, message): self.message = message
+        def raise_for_status(self): pass
+        def json(self): return {"choices": [{"message": self.message}]}
+
+    def post(url, **kwargs):
+        sent.append(list(kwargs["json"]["messages"]))
+        turn = turns[len(sent) - 1]
+        if isinstance(turn, Exception):
+            raise turn
+        return Reply(turn)
+
+    return post, sent
+
+
+def tool_call(name, arguments):
+    import json
+    return {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
+                                                 "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+
+def test_chat_runs_a_tool_then_answers(chat_tools):
+    post, sent = fake_groq(tool_call("team_form", {"team": "Arsenal", "matches": None}), {"content": "done"})
+    answer, used = app_module("tab_chat").ask([{"role": "user", "content": "form?"}], chat_tools, "key", post=post)
+    assert answer == "done" and used == ["team_form"]
+    assert sent[1][-2]["tool_calls"][0]["id"] == sent[1][-1]["tool_call_id"] == "c1"
+    assert sent[1][-1]["role"] == "tool" and "Arsenal" in sent[1][-1]["content"]
+
+
+def test_chat_rejects_percentages_that_are_not_in_the_data(chat_tools):
+    chat = app_module("tab_chat")
+    question = [{"role": "user", "content": "Augsburg v Dortmund?"}]
+    row = store.read("predictions").iloc[0]
+    call = tool_call("match_prediction", {"home": row.home, "away": row.away})
+    good = {"content": f"Home win {row.home_win_pct}%."}
+    post, sent = fake_groq(call, {"content": "Home win 99%."}, good)
+    assert chat.ask(question, chat_tools, "key", post=post)[0] == good["content"]
+    assert "did not come from any tool result" in sent[2][-1]["content"]
+    post, _ = fake_groq({"content": "Certainly 99%."}, {"content": "Still 99%."})
+    assert chat.ask(question, chat_tools, "key", post=post)[0] == chat.SORRY
+
+
+def test_chat_retries_once_after_a_timeout(chat_tools):
+    import requests
+    post, sent = fake_groq(requests.ReadTimeout("slow"), {"content": "hello"})
+    assert app_module("tab_chat").ask([{"role": "user", "content": "hi"}], chat_tools, "key", post=post)[0] == "hello"
+    assert len(sent) == 2
+
+
+def test_chat_error_shows_the_status_and_reason():
+    import requests
+
+    class Response:
+        status_code = 422
+        def json(self): return {"error": {"message": "bad field"}}
+
+    text = app_module("tab_chat").error_message(requests.HTTPError(response=Response()))
+    assert "422" in text and "bad field" in text
+
+
+def test_league_table_adds_up(chat_tools):
+    out = chat_tools.league_table("Premier League")["table"]
+    assert all(r["played"] == r["won"] + r["drawn"] + r["lost"] for r in out)
+    assert sum(r["for"] for r in out) == sum(r["against"] for r in out)
+    assert [r["points"] for r in out] == sorted((r["points"] for r in out), reverse=True)
+
+
+def test_app_does_not_need_training_libraries():
+    """Streamlit Cloud installs app/requirements.txt only, which has no torch, lightgbm, scikit-learn or scipy."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    code = ("import sys; sys.modules.update(dict.fromkeys(['torch','lightgbm','sklearn','scipy','joblib']));"
+            f"sys.path[:0]=[{str(root)!r}, {str(root / 'app')!r}, {str(root / 'app' / 'tabs')!r}];"
+            "import tab_preview, tab_goals, tab_season, tab_chat, tab_model")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+def test_chat_tab_shows_a_message_when_the_service_is_unreachable(monkeypatch):
+    from pathlib import Path
+    import requests
+    from streamlit.testing.v1 import AppTest
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "data/serving/markets.parquet").exists():
+        pytest.skip("run python -m matchmodel.daily first")
+
+    def offline(*args, **kwargs):
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setenv("GROQ_API_KEY", "not-a-real-key")
+    monkeypatch.setattr(requests, "post", offline)
+    monkeypatch.setattr(app_module("tab_chat").ask, "__defaults__", ("openai/gpt-oss-120b", offline))
+    at = AppTest.from_file(str(root / "app/streamlit_app.py"), default_timeout=120).run()
+    at.text_input(key="chat_text").input("hello")
+    at.button(key="chat_send").click().run()
+    assert not at.exception and any("could not be reached" in e.value for e in at.error)

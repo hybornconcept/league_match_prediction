@@ -1,91 +1,181 @@
-# league_match_prediction
+# ⚽ Top 5 European Leagues: Match Prediction
 
-Win / draw / loss probabilities for Europe's top five leagues, refreshed every day.
+**Calibrated win / draw / loss probabilities for the Premier League, La Liga, Bundesliga, Serie A and Ligue 1, rebuilt every day and tested only on matches the model had never seen.**
 
-    football-data.co.uk (results, stats, odds) ┐
-    ESPN (fixtures, venues, final scores)      ┴> clean -> validate -> retrain -> predict -> BigQuery -> Streamlit
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-GRU-EE4C2C?logo=pytorch&logoColor=white)
+![BigQuery](https://img.shields.io/badge/Warehouse-BigQuery-4285F4?logo=googlebigquery&logoColor=white)
+![Streamlit](https://img.shields.io/badge/App-Streamlit-FF4B4B?logo=streamlit&logoColor=white)
+[![daily-update](https://github.com/hybornconcept/league_match_prediction/actions/workflows/daily.yml/badge.svg)](https://github.com/hybornconcept/league_match_prediction/actions/workflows/daily.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-GitHub Actions runs `python -m matchmodel.daily` at 06:17 Nigeria time. The app only reads ready-made tables,
-so it opens fast and does not need torch or the model.
+<!-- After deploying, delete this comment and add: **[▶ Open the live dashboard](https://your-app.streamlit.app)** -->
 
-## 1. Run it on your computer (PowerShell, project folder)
-    uv sync
-    uv pip install google-cloud-bigquery db-dtypes
-    uv run python -m matchmodel.daily
-    uv run pytest tests
-    uv run streamlit run app/streamlit_app.py
+![Pipeline flowchart: data sources, ingestion, models, BigQuery and the Streamlit app](images/pipeline_flowchart.png)
 
-`data/processed/matches.parquet` is the history. Each run reads the latest match date in it and downloads only
-the season files from a week before that date (normally 5 files). `data/raw` for past seasons is not needed.
-ESPN fetching starts at the current season the first time, then a week before your latest result.
+[Results](#results) · [The app](#the-app) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Deploy](#deploy) · [Limitations](#limitations)
 
-Optional, once: `uv run python -m matchmodel.daily --backfill-venues` adds venues for past seasons. It saves
-them in `data/processed/espn_events.parquet`; commit that file so GitHub has them too.
-**Check these lines in the output of the first run:**
-- `ESPN: N of M requests failed` should not appear.
-- `ESPN names not matched ...`: if a listed club is not newly promoted, create `data/team_names.json`,
-  for example `{"ESPN name": "football-data name"}`, and run again.
+## Why this project
 
-## 2. BigQuery (once)
-1. In Google Cloud, create a project, turn on billing and enable the BigQuery API. (The free sandbox expires
-   tables after 60 days, which would lose your prediction log.)
-2. IAM > Service accounts: create `pipeline` with roles **BigQuery Data Editor** and **BigQuery Job User**.
-   Create a JSON key.
-3. Create a second account `app` with **BigQuery Data Viewer** and **BigQuery Job User**, and a key.
-4. Never commit either key file.
+Plenty of football predictors advertise high accuracy. Few show how it was measured. This one is built so every number can be checked:
 
-The dataset `football` and its tables are created by the first run:
-`matches`, `predictions`, `oof` (back-test), `meta`, and `predictions_log` (every prediction made in the
-week before kickoff, your live track record).
+- **No peeking.** Each match is described using only what was known before that date.
+- **Walk-forward testing.** A season is scored by models trained on earlier seasons alone.
+- **A quality gate.** A new model that fails the test never replaces the old one.
+- **A public track record.** Picks made before kickoff are logged and shown next to what happened, misses included.
 
-## 3. GitHub Actions (once)
-Push the project, then in the repository: **Settings > Secrets and variables > Actions**
-- Secret `GCP_SA_KEY`: the whole JSON of the `pipeline` key.
-- Variable `GCP_PROJECT`: your project id.
-- Variable `BQ_DATASET`: `football` (optional).
+## Results
 
-Then **Actions > daily-update > Run workflow** and check that it turns green.
+Back-test on **6,000 unseen matches**, 2023-24 to December 2026.
 
-## 4. Streamlit Community Cloud (once)
-New app > your repository > main file `app/streamlit_app.py` > Python 3.12.
-`app/requirements.txt` is used automatically. In **Advanced settings > Secrets**:
+| | Accuracy | Log loss (lower is better) |
+| --- | ---: | ---: |
+| Always pick the home side | 43.3% | n/a |
+| Model, statistics only | 53.3% | 0.979 |
+| **Model, with pre-match odds** | **53.8%** | **0.968** |
+| Average bookmaker odds | 54.0% | 0.966 |
 
-    GCP_PROJECT = "your-project-id"
-    BQ_DATASET = "football"
+Football has a lot of luck in it. The model comes close to the bookmakers but **does not beat them**, and this project does not claim to.
 
-    [gcp_service_account]
-    # copy every field of the app account's JSON key as name = "value"
-    type = "service_account"
-    project_id = "..."
-    private_key = """-----BEGIN PRIVATE KEY-----
-    ...
-    -----END PRIVATE KEY-----
-    """
-    client_email = "..."
-    token_uri = "https://oauth2.googleapis.com/token"
+**Confidence means something.** When the model is surer, it is right more often (statistics only):
 
-The app caches tables for 30 minutes.
+| Model's top probability | Share of matches | Correct |
+| --- | ---: | ---: |
+| Any | 100% | 53.3% |
+| 60% or more | 25% | 70.9% |
+| 70% or more | 10% | 78.5% |
+| 80% or more | 2% | 88.8% |
 
-## How updating works
-- Retraining happens only when results, stats, odds or model code changed. Finished seasons are cached.
-- A new model is used only if it passes the quality gate; otherwise the run fails and the old data stays.
-- A download or validation failure stops the run before publishing. GitHub emails you about failed runs.
-- A new season starts by itself on 1 July.
-- Final scores come from ESPN, so a played match stops showing a prediction at the next daily run even if
-  detailed statistics have not arrived yet.
+**Goals markets** (7,826 unseen matches):
 
-## Cautions
-- The `%%writefile` cells in `notebooks/02_match_model_v2.ipynb` would **overwrite** `matchmodel/predict.py`,
-  `features.py` and `models.py` with older versions. Do not rerun them.
-- `setup_project.py --force` would overwrite the updated files in `src/footy/`.
-- ESPN's feed is unofficial and can change. Confirm that both data sources allow commercial use before selling.
+| Market | Model | League's usual rate |
+| --- | ---: | ---: |
+| Over 2.5 goals | 57.1% | 54.2% |
+| Both teams to score | 55.1% | 54.4% |
 
-## Would notebook 01 have helped?
-No meaningful gain. Log loss on unseen seasons (lower is better):
+The edge on "both teams to score" is very small.
 
-| Season | 02 model (statistics only) | 01 model | 50/50 mix |
-|---|---|---|---|
-| 2023-24 | 0.9738 | 0.9779 | 0.9740 |
-| 2024-25 | 0.9786 | 0.9822 | 0.9789 |
-| 2025-26 | 0.9869 | 0.9932 | 0.9886 |
-| 2026-27 | 0.9765 | 0.9755 | 0.9744 |
+## The app
+
+| Tab | What you get |
+| --- | --- |
+| **Match preview** | Pick two clubs and see win, draw and loss probabilities, recent form and past meetings |
+| **Goals markets** | Over 2.5 goals and both teams to score |
+| **Season track record** | This season's played matches: the pick, the result, hit or miss |
+| **AI chat** | Questions in plain English about fixtures, form, tables and accuracy |
+| **Model track record** | Sliders for confidence and temperature over the back-test |
+
+The chat model never makes predictions. It can only read the app's tables through a fixed set of tools, and every percentage it quotes is checked against them before you see it.
+
+## How it works
+
+1. **Collect.** Results, match statistics and odds come from [football-data.co.uk](https://www.football-data.co.uk/); fixtures, venues and final scores from ESPN. Only recent data is downloaded on each run.
+2. **Validate.** Bad data stops the run, and yesterday's good data stays live.
+3. **Engineer features.** Elo, pi-ratings, attack and defence strength, rest days, rolling form and each side's last 10 matches.
+4. **Blend four models.**
+
+   | Model | What it adds |
+   | --- | --- |
+   | Logistic regression | A stable baseline |
+   | LightGBM | Non-linear interactions |
+   | Poisson with Dixon-Coles correction | Goals and scorelines |
+   | GRU neural network (PyTorch) | Patterns across recent match sequences |
+
+   The blend weights and temperature are learned from earlier seasons only.
+5. **Publish.** Tables go to BigQuery, with a local Parquet copy. The app reads finished tables, so it needs no PyTorch and no model file.
+6. **Repeat.** GitHub Actions runs the whole chain at 06:17 Nigeria time every day.
+
+## Quick start
+
+You need Python 3.12+ and [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+git clone https://github.com/hybornconcept/league_match_prediction.git
+cd league_match_prediction
+uv sync
+uv run python -m matchmodel.daily          # fetch, train, predict
+uv run python -m pytest -q                 # tests
+uv run streamlit run app/streamlit_app.py  # open the app
+```
+
+No cloud account is needed: without `GCP_PROJECT`, tables are saved in `data/serving/`.
+
+To switch on BigQuery and the chat, create a `.env` file (never commit it) and add `--env-file .env` after `uv run`:
+
+```ini
+GCP_PROJECT=your-project-id
+BQ_DATASET=your_dataset
+GOOGLE_APPLICATION_CREDENTIALS=credentials.json
+GROQ_API_KEY=your-groq-key
+```
+
+Predict a single match from the command line:
+
+```bash
+uv run python -m matchmodel.predict --home Barcelona --away "Real Madrid" --date 2027-01-10
+```
+
+## Deploy
+
+<details>
+<summary><b>BigQuery, GitHub Actions and Streamlit Community Cloud</b></summary>
+
+**BigQuery**
+
+1. Create a project and enable the BigQuery API. Turn on billing: the free sandbox expires tables after 60 days, which would erase the prediction log.
+2. Create a service account for the pipeline with **BigQuery Data Editor** and **BigQuery Job User**.
+3. Create a second one for the app with **BigQuery Data Viewer** and **BigQuery Job User**.
+
+**GitHub Actions** (Settings → Secrets and variables → Actions)
+
+| Name | Type | Value |
+| --- | --- | --- |
+| `GCP_SA_KEY` | Secret | The pipeline account's JSON key |
+| `GCP_PROJECT` | Variable | Your project ID |
+| `BQ_DATASET` | Variable | Your dataset name |
+
+Then run **Actions → daily-update → Run workflow**.
+
+**Streamlit Community Cloud**
+
+Set the main file to `app/streamlit_app.py` and Python to 3.12. Dependencies come from `app/requirements.txt`. Add these under **Secrets**, keeping the first three lines above the section header:
+
+```toml
+GROQ_API_KEY = "your-groq-key"
+GCP_PROJECT = "your-project-id"
+BQ_DATASET = "your_dataset"
+
+[gcp_service_account]
+# every field from the app account's JSON key, as name = "value"
+```
+
+</details>
+
+## Project map
+
+```text
+app/            Streamlit app (one file per tab in app/tabs/)
+matchmodel/     features, models, training, prediction, daily job
+src/footy/      download, clean, merge and validate
+tests/          model, pipeline and app tests
+notebooks/      research notebooks
+reports/        evaluation results
+.github/        daily workflow
+```
+
+> The notebooks are kept as research history. Do not rerun the `%%writefile` cells in `02_match_model_v2.ipynb`: they would overwrite newer code in `matchmodel/`.
+
+## Limitations
+
+- Predictions are probabilities, not certainties. Draws are especially hard to call.
+- The model covers league matches in these five leagues only. It does not know about injuries, suspensions or line-ups.
+- Fixtures far in the future use today's form and will change as results come in.
+- ESPN's feed is unofficial and can change without notice. Check the data providers' terms before any commercial use.
+
+**18+ · For information only, not betting advice. Please gamble responsibly.**
+
+## Author
+
+Built by **Franklyn** ([@hybornconcept](https://github.com/hybornconcept)) · HYBORN
+
+Released under the [MIT License](LICENSE).
